@@ -19,7 +19,7 @@ Parte do ecossistema **CapIAu** (Fernando Gomes Côrtes · CriaLab/UEG · Vozes 
 
 **Modo dev**:
 ```bash
-.venv/Scripts/pip install -r requirements.txt
+.venv/Scripts/pip install -r requirements-dev.txt   # runtime + pytest
 python capiau.py        # ou: python run.py
 ```
 
@@ -33,15 +33,25 @@ python capiau.py        # ou: python run.py
 
 ## Verificação
 
-Comando canônico de verificação ad-hoc (regressões conhecidas; não substitui pytest):
+Comando canônico (suíte rápida; `pytest.ini` exclui os marcadores `slow` e `desktop`):
 
 ```bash
-.venv/Scripts/python verificar.py
+.venv/Scripts/pip install -r requirements-dev.txt   # primeira vez (runtime + pytest)
+.venv/Scripts/python -m pytest -q
 ```
 
+Sob demanda:
+
+```bash
+.venv/Scripts/python -m pytest -m slow      # busca semântica real (carrega embeddings)
+.venv/Scripts/python -m pytest -m desktop   # artefatos de distribuição (exe, banco do dist, atalho)
+```
+
+`verificar.py` é só um atalho que roda a suíte rápida e propaga o exit code.
 Cobre: sintaxe de `app/`, derivação de nomes winget, limpeza de nomes de registro,
 classificação sistema/dependência, shapes do fastembed, fallback de embeddings,
-artefatos de distribuição (exe, banco, atalho) e integridade dos docs.
+integridade dos docs — e, com marcadores, artefatos de distribuição e a busca semântica real.
+O GitHub Actions roda a suíte rápida a cada push/PR (`.github/workflows/ci.yml`).
 
 ## Estrutura
 
@@ -56,6 +66,8 @@ app/          backend (FastAPI + SQLite)
   exporters.py  winget.json / choco / markdown / UniGetUI CLI
   main.py       rotas da API
 web/static/   interface (HTML/CSS/JS, sem build)
+tests/        pytest (suíte canônica; ver pytest.ini)
+.github/      workflow de CI (GitHub Actions)
 assets/       scan_registry.ps1 + candidatos.json (pool de sugestões)
 dados/        capiau.db + cache de modelos (gerado em runtime)
 ```
