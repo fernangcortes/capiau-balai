@@ -157,6 +157,19 @@ rotativo no lugar do contorno. Aplique no ícone do botão correspondente enquan
 some ao terminar (com estado de erro se falhar). Me mostre as opções visuais antes de escolher.
 Mostre o plano antes de implementar. Me faça perguntas.
 
+## Prompt 12 — verificação canônica (pytest)
+
+O projeto tem `verificar.py` (verificação ad-hoc com prints e exit code), mas as ferramentas
+não o reconhecem como suíte de testes, o que gera atrito a cada alteração. Transforme a
+verificação em **pytest de verdade**: crie `tests/test_verificacao.py` reaproveitando as
+checagens do `verificar.py` como funções de teste (`def test_...`), mantenha o
+`verificar.py` como atalho (ou substitua-o por instruções no README), adicione `pytest` ao
+`requirements.txt` (ou um `requirements-dev.txt`) e documente o comando canônico
+(`.venv\Scripts\python -m pytest -q`). Avalie incluir as checagens pesadas (busca semântica
+com modelo carregado) como testes marcados `@pytest.mark.slow` que rodam só sob demanda.
+Sugira também um workflow de CI mínimo (GitHub Actions) pra rodar os testes no push — e me
+pergunte se quero o CI já ou depois. Mostre o plano antes de implementar. Me faça perguntas.
+
 ---
 
 # Plano de commits atômicos (executar só com aprovação)
