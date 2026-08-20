@@ -2,7 +2,7 @@
 
 Inventário inteligente dos aplicativos instalados na máquina, com **busca semântica**, **grafo de relações** e **pacotes exportáveis** (UniGetUI/winget + choco).
 
-Parte do ecossistema **CapIAu** (Fernando Gomes Côrtes · CriaLab/UEG · Vozes do Asfalto).
+Parte do ecossistema **CapIAu**.
 
 ## O que faz
 

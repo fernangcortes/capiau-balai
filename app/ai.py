@@ -5,24 +5,28 @@ import json
 import os
 import re
 import time
+from pathlib import Path
 
 import httpx
 
 from . import config, db as dbmod
 
 SYS_PERFIL = (
-    "O usuário é Fernando, cineasta e técnico audiovisual do CriaLab/UEG (laboratório "
-    "de audiovisual), dono da produtora Vozes do Asfalto, e 'vibe coder'. Ele trabalha com: "
-    "produção de vídeo 4K/RAW, edição, live/streaming (OBS, vMix, NDI, ATEM), servidores de "
-    "mídia (Jellyfin, rclone), automação de rádio, IA para codificação (VS Code, Hermes, "
-    "Copilot, Kimi, Windsurf), design, e infraestrutura local (Docker, Hyper-V). "
+    "O usuário é um profissional de produção audiovisual e desenvolvedor 'vibe coder': "
+    "usa o computador como ferramenta de trabalho — produção de vídeo 4K/RAW, edição, "
+    "live/streaming (OBS, vMix, NDI, ATEM), servidores de mídia (Jellyfin, rclone), "
+    "automação, IA para codificação (VS Code, Copilot), design e infraestrutura local "
+    "(Docker). NÃO invente usos lúdicos ou pessoais para as ferramentas: descreva "
+    "aplicativos pelo seu papel profissional/técnico real. "
     "Responda SEMPRE em português do Brasil e em JSON estrito, sem markdown."
 )
 
 
 def _key_from_hermes_env() -> str:
+    # fallback: .env do Hermes (descoberto pelo home do usuário, sem caminho fixo)
+    env_path = Path(os.environ.get("HERMES_HOME", Path.home() / "AppData/Local/hermes")) / ".env"
     try:
-        for line in open(r"C:\Users\FGC\AppData\Local\hermes\.env", encoding="utf-8", errors="ignore"):
+        for line in open(env_path, encoding="utf-8", errors="ignore"):
             line = line.strip()
             if line.startswith("OPENROUTER_API_KEY="):
                 return line.split("=", 1)[1].strip().strip('"')

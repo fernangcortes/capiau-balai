@@ -85,8 +85,10 @@ def test_embed_fallback():
 
 # ---------------------------------------------------------------- docs
 def test_docs_prompts_completos():
+    # arquivo de trabalho local (não versionado no repo público) — pula no CI
     docs = ROOT / "docs" / "prompts-nova-sessao.md"
-    assert docs.exists(), "docs/prompts-nova-sessao.md ausente"
+    if not docs.exists():
+        pytest.skip("docs/prompts-nova-sessao.md ausente (arquivo local de trabalho)")
     texto = docs.read_text(encoding="utf-8")
     assert "Plano de commits" in texto, "seção 'Plano de commits' ausente no doc"
     partes = re.split(r"(?m)^(?=## Prompt )", texto)

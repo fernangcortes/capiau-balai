@@ -6,3 +6,5 @@ build/
 dist/
 dados/
 *.nupkg
+# arquivo de trabalho local (instruções do agente; não vai pro repo público)
+docs/prompts-nova-sessao.md
