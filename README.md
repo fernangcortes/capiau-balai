@@ -13,6 +13,17 @@ Parte do ecossistema **CapIAu** (Fernando Gomes Côrtes · CriaLab/UEG · Vozes 
 - **Pacotes**: grupos nomeados de apps que exportam `winget.json` (import direto no UniGetUI), linha `choco install` e markdown — com botões "abrir no winget" e "abrir no UniGetUI"
 - **Sugestões IA**: candidatos consolidados + novidades, ranqueados contra o que você já tem, com explicação "por que combina" — aviso discreto (bolinha laranja no ícone, configurável)
 
+## Screenshots
+
+| Aba | Print |
+|---|---|
+| **Aplicativos** — lista com busca híbrida e ações por app | ![Aplicativos](docs/screenshots/apps.png) |
+| **Grafo** — relações entre apps (vis-network) | ![Grafo](docs/screenshots/grafo.png) |
+| **Pacotes** — grupos exportáveis (winget/choco/markdown) | ![Pacotes](docs/screenshots/pacotes.png) |
+| **Extensões** — extensões do VS Code | ![Extensões](docs/screenshots/extensoes.png) |
+| **Sugestões** — candidatos ranqueados por IA | ![Sugestões](docs/screenshots/sugestoes.png) |
+| **Ajustes** — chave OpenRouter, modelos, manutenção | ![Ajustes](docs/screenshots/ajustes.png) |
+
 ## Usar
 
 **Executável** (recomendado): rodar `dist/CapIAuBalai/CapIAuBalai.exe` — abre o navegador em `http://127.0.0.1:8770`. Portátil: a pasta `dados/` fica ao lado do exe (o catálogo inteiro vai junto ao copiar a pasta).
