@@ -53,7 +53,7 @@ def copy_to_clipboard(text: str):
         return False
 
 
-def _unigetui_cli(args: list[str], timeout=8) -> bool:
+def _unigetui_cli(args: list[str], timeout=15) -> bool:
     """Roda o CLI do UniGetUI; False se o CLI não respondeu."""
     exe = Path(WINGET_EXE)
     if not exe.exists():
@@ -68,9 +68,11 @@ def _unigetui_cli(args: list[str], timeout=8) -> bool:
 
 def open_unigetui(ids: list[str]):
     """Abre o UniGetUI já na página do pacote (package show). Fallback: abre o app."""
-    if ids and _unigetui_cli(["package", "show", "--id", ids[0], "--manager", "winget"]):
+    if ids and _unigetui_cli(["package", "show", "--id", ids[0], "--source", "winget"]):
         return True
-    subprocess.Popen(["cmd", "/c", "start", "", "wingetui"], creationflags=subprocess.CREATE_NO_WINDOW)
+    exe = Path(WINGET_EXE)
+    if exe.exists():
+        subprocess.Popen([str(exe)], creationflags=subprocess.CREATE_NO_WINDOW)
     return False
 
 
