@@ -4,6 +4,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -16,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import ai as aimod
-from . import collectors, config, db as dbmod, exporters as exp, search as searchmod
+from . import collectors, config, db as dbmod, exporters as exp, launcher, search as searchmod
 
 app = FastAPI(title="CapIAu Balai")
 
@@ -110,6 +111,16 @@ def apps_list(show_hidden: bool = False, only_new: bool = False):
     if only_new:
         q += " AND is_new=1"
     rows = _rows(db.execute(q + " ORDER BY name COLLATE NOCASE"))
+    if rows:
+        keys = [r["key"] for r in rows]
+        ph = ",".join("?" * len(keys))
+        by_key: dict[str, list] = {}
+        for pr in db.execute(f"SELECT key, path, kind FROM tool_paths WHERE key IN ({ph})", keys):
+            by_key.setdefault(pr["key"], []).append(
+                {"path": pr["path"], "kind": pr["kind"],
+                 "flag": collectors.flag_location(pr["path"])})
+        for r in rows:
+            r["paths"] = by_key.get(r["key"], [])
     db.close()
     return {"items": rows}
 
@@ -127,8 +138,11 @@ def app_detail(app_id: int):
     pkgs = _rows(db.execute(
         "SELECT p.id, p.name FROM packages p JOIN package_items pi ON pi.package_id=p.id WHERE pi.app_id=?",
         (app_id,)))
+    paths = _rows(db.execute("SELECT path, kind FROM tool_paths WHERE key=?", (r["key"],)))
+    for p in paths:
+        p["flag"] = collectors.flag_location(p["path"])
     db.close()
-    return {"app": dict(r), "relacoes": rels, "pacotes": pkgs}
+    return {"app": dict(r), "relacoes": rels, "pacotes": pkgs, "paths": paths}
 
 
 class AppPatch(BaseModel):
@@ -162,6 +176,17 @@ def app_patch(app_id: int, body: AppPatch):
     return {"ok": True}
 
 
+@app.post("/api/apps/{app_id}/open")
+def app_open(app_id: int):
+    """Abre o programa instalado (resolução: install_location → App Paths → Start Menu → shell)."""
+    db = d()
+    r = db.execute("SELECT * FROM apps WHERE id=?", (app_id,)).fetchone()
+    db.close()
+    if not r:
+        raise HTTPException(404)
+    return launcher.open_app(dict(r))
+
+
 # ------------------------------------------------------------------ busca
 @app.get("/api/search")
 def search(q: str = "", show_hidden: bool = False):
@@ -171,32 +196,219 @@ def search(q: str = "", show_hidden: bool = False):
     return res
 
 
-# ------------------------------------------------------------------ grafo
-@app.get("/api/graph")
-def graph(com_extensoes: bool = False, com_pacotes: bool = True):
+# ------------------------------------------------------------------ ferramentas CLI
+@app.get("/api/tools/report")
+def tools_report():
+    """Relatório das ferramentas de linha de comando: cópias múltiplas,
+    lugares suspeitos e lista completa com caminhos."""
     db = d()
+    rows = _rows(db.execute(
+        "SELECT a.id, a.name, a.key, a.version, a.source, a.install_location, "
+        "tp.path, tp.kind FROM apps a LEFT JOIN tool_paths tp ON tp.key=a.key "
+        "WHERE a.hidden=0 AND a.hidden_auto=0 ORDER BY a.name COLLATE NOCASE"))
+    by_id: dict[int, dict] = {}
+    for r in rows:
+        it = by_id.setdefault(r["id"], {
+            "id": r["id"], "name": r["name"], "key": r["key"], "version": r["version"],
+            "source": r["source"], "install_location": r["install_location"], "paths": []})
+        if r["path"]:
+            it["paths"].append({"path": r["path"], "kind": r["kind"],
+                                "flag": collectors.flag_location(r["path"])})
+    items = sorted(by_id.values(), key=lambda x: collectors.compact(x["name"]))
+    for i in items:
+        i["kind"] = "+".join(dict.fromkeys(p["kind"] for p in i["paths"] if p["kind"]))
+    duplicados = [i for i in items if len(i["paths"]) > 1]
+    suspeitos = []
+    for i in items:
+        for p in i["paths"]:
+            if p["flag"]:
+                suspeitos.append({"id": i["id"], "name": i["name"],
+                                  "path": p["path"], "motivo": p["flag"]})
+        if i["install_location"]:
+            f = collectors.flag_location(i["install_location"])
+            if f:
+                suspeitos.append({"id": i["id"], "name": i["name"],
+                                  "path": i["install_location"], "motivo": f})
+    db.close()
+    return {
+        "items": items, "duplicados": duplicados, "suspeitos": suspeitos,
+        "resumo": {
+            "com_caminhos": len([i for i in items if i["paths"]]),
+            "duplicados": len(duplicados),
+            "suspeitos": len(suspeitos),
+            "cli": len([i for i in items if i["source"] == "cli"]),
+        },
+    }
+
+
+# ------------------------------------------------------------------ grafo
+def _norm_pub(p):
+    """Normaliza publisher para agrupar famílias (ex.: 'Adobe Inc.' == 'adobe')."""
+    if not p:
+        return ""
+    s = p.strip().lower().split("\\")[0]
+    s = re.sub(r"\b(inc|llc|ltd|corp|corporation|gmbh|co|sa|s\.a)\.?$", "", s)
+    return re.sub(r"\s+", " ", s).strip(" .,")
+
+
+def _graph_data(db, com_extensoes=False, com_pacotes=True, com_categorias=True,
+                com_familias=True, com_ia=True):
+    """Monta nós e arestas do grafo em camadas: ia, família, categoria, pacote, extensões."""
     nodes, edges = [], []
-    for r in db.execute("SELECT * FROM apps WHERE hidden=0 AND hidden_auto=0").fetchall():
-        nodes.append({"id": r["id"], "tipo": "app", "nome": r["name"],
-                      "categoria": r["category"] or "Outro", "versao": r["version"]})
+    apps = [dict(r) for r in db.execute(
+        "SELECT * FROM apps WHERE hidden=0 AND hidden_auto=0").fetchall()]
+    app_ids = {a["id"] for a in apps}
+    for a in apps:
+        nodes.append({"id": a["id"], "tipo": "app", "nome": a["name"],
+                      "categoria": a["category"] or "Outro", "versao": a["version"]})
+    # -- integrações apontadas pela IA (vínculos reais entre programas)
+    if com_ia:
+        for r in db.execute("SELECT * FROM relations WHERE kind='ia'").fetchall():
+            if r["app_a"] in app_ids and r["app_b"] in app_ids:
+                edges.append({"from": r["app_a"], "to": r["app_b"],
+                              "rotulo": r["label"], "tipo": "ia", "detalhe": r["detail"] or ""})
+    # -- famílias: mesmo publisher normalizado (2+ apps)
+    if com_familias:
+        fam: dict[str, list[dict]] = {}
+        for a in apps:
+            k = _norm_pub(a["publisher"])
+            if k:
+                fam.setdefault(k, []).append(a)
+        for members in fam.values():
+            if len(members) < 2:
+                continue
+            pub = members[0]["publisher"]
+            ids = [m["id"] for m in members]
+            if len(members) <= 8:
+                for i in range(len(ids)):
+                    for j in range(i + 1, len(ids)):
+                        edges.append({"from": ids[i], "to": ids[j],
+                                      "rotulo": "mesma família", "tipo": "familia",
+                                      "detalhe": pub})
+            else:  # famílias grandes viram estrela para não virar emaranhado
+                for other in ids[1:]:
+                    edges.append({"from": ids[0], "to": other,
+                                  "rotulo": "mesma família", "tipo": "familia",
+                                  "detalhe": pub})
+    # -- categorias: hub por categoria (2+ apps), garante que nenhum app fique solto
+    if com_categorias:
+        por_cat: dict[str, list[dict]] = {}
+        for a in apps:
+            por_cat.setdefault(a["category"] or "Outro", []).append(a)
+        for cat, members in por_cat.items():
+            if len(members) < 2:
+                continue
+            nid = f"cat:{cat}"
+            nodes.append({"id": nid, "tipo": "categoria", "nome": cat, "categoria": "hub"})
+            for m in members:
+                edges.append({"from": nid, "to": m["id"], "rotulo": "pertence", "tipo": "categoria"})
+    # -- pacotes definidos pelo usuário
     if com_pacotes:
         for p in db.execute("SELECT * FROM packages").fetchall():
             nodes.append({"id": f"pkg:{p['id']}", "tipo": "pacote", "nome": p["name"], "categoria": "pacote"})
             for pi in db.execute("SELECT app_id FROM package_items WHERE package_id=?", (p["id"],)).fetchall():
-                edges.append({"from": f"pkg:{p['id']}", "to": pi["app_id"], "rotulo": "contém", "tipo": "pacote"})
-    vscode_id = None
-    for r in db.execute("SELECT id,name FROM apps WHERE name LIKE '%visual studio code%'").fetchall():
-        vscode_id = r["id"]; break
+                if pi["app_id"] in app_ids:
+                    edges.append({"from": f"pkg:{p['id']}", "to": pi["app_id"],
+                                  "rotulo": "contém", "tipo": "pacote"})
+    # -- extensões do VS Code
     if com_extensoes:
+        vscode_id = None
+        for r in db.execute("SELECT id,name FROM apps WHERE name LIKE '%visual studio code%'").fetchall():
+            vscode_id = r["id"]; break
         for e in db.execute("SELECT * FROM extensions WHERE hidden=0").fetchall():
             nodes.append({"id": f"ext:{e['id']}", "tipo": "extensao", "nome": e["ext_id"].split(".")[-1],
                           "categoria": "extensão", "versao": e["ext_id"]})
             if vscode_id:
                 edges.append({"from": vscode_id, "to": f"ext:{e['id']}", "rotulo": "contém", "tipo": "contem"})
-    for r in db.execute("SELECT * FROM relations").fetchall():
-        edges.append({"from": r["app_a"], "to": r["app_b"], "rotulo": r["label"], "tipo": r["kind"]})
+    return nodes, edges
+
+
+@app.get("/api/graph")
+def graph(com_extensoes: bool = False, com_pacotes: bool = True, com_categorias: bool = True,
+          com_familias: bool = True, com_ia: bool = True):
+    db = d()
+    nodes, edges = _graph_data(db, com_extensoes, com_pacotes, com_categorias, com_familias, com_ia)
     db.close()
     return {"nodes": nodes, "edges": edges}
+
+
+@app.get("/api/graph/report")
+def graph_report():
+    """Relatório das ligações: resumo, apps isolados, hubs, famílias e relações da IA."""
+    db = d()
+    nodes, edges = _graph_data(db, com_extensoes=False, com_pacotes=True,
+                               com_categorias=True, com_familias=True, com_ia=True)
+    by_tipo: dict[str, int] = {}
+    degree: dict = {}
+    for e in edges:
+        by_tipo[e["tipo"]] = by_tipo.get(e["tipo"], 0) + 1
+        degree[e["from"]] = degree.get(e["from"], 0) + 1
+        degree[e["to"]] = degree.get(e["to"], 0) + 1
+    app_nodes = [n for n in nodes if n["tipo"] == "app"]
+    isolados = sorted(
+        ({"id": n["id"], "nome": n["nome"], "categoria": n["categoria"]}
+         for n in app_nodes if degree.get(n["id"], 0) == 0),
+        key=lambda x: x["nome"].lower())
+    hubs = [{"nome": n["nome"], "grau": degree.get(n["id"], 0), "categoria": n["categoria"]}
+            for n in sorted(app_nodes, key=lambda x: -degree.get(x["id"], 0))[:10]]
+    por_cat: dict[str, int] = {}
+    for e in edges:
+        if e["tipo"] == "categoria" and str(e["from"]).startswith("cat:"):
+            por_cat[str(e["from"])[4:]] = por_cat.get(str(e["from"])[4:], 0) + 1
+    cats = [{"categoria": k, "apps": v} for k, v in sorted(por_cat.items(), key=lambda kv: -kv[1])]
+    fam: dict[str, list] = {}
+    for a in db.execute("SELECT name,publisher FROM apps WHERE hidden=0 AND hidden_auto=0").fetchall():
+        k = _norm_pub(a["publisher"])
+        if k:
+            fam.setdefault(k, []).append({"nome": a["name"], "publisher": a["publisher"]})
+    familias = [{"publisher": v[0]["publisher"], "apps": sorted(x["nome"] for x in v)}
+                for v in fam.values() if len(v) >= 2]
+    familias.sort(key=lambda f: -len(f["apps"]))
+    rel_ia = [{"a": r["na"], "b": r["nb"], "rotulo": r["label"], "detalhe": r["detail"] or ""}
+              for r in db.execute(
+        "SELECT r.label, r.detail, a.name na, b.name nb FROM relations r "
+        "JOIN apps a ON a.id=r.app_a JOIN apps b ON b.id=r.app_b "
+        "WHERE r.kind='ia' ORDER BY a.name COLLATE NOCASE").fetchall()]
+    db.close()
+    return {"resumo": {"apps": len(app_nodes), "arestas": len(edges), "por_tipo": by_tipo,
+                       "isolados": len(isolados)},
+            "isolados": isolados, "hubs": hubs, "categorias": cats,
+            "familias": familias, "relacoes_ia": rel_ia}
+
+
+@app.get("/api/graph/app/{app_id}")
+def graph_app(app_id: int):
+    """Todas as ligações de um app, por camada, com a explicação de cada uma."""
+    db = d()
+    r = db.execute("SELECT * FROM apps WHERE id=?", (app_id,)).fetchone()
+    if not r:
+        db.close()
+        raise HTTPException(404)
+    nodes, edges = _graph_data(db, com_extensoes=False, com_pacotes=True,
+                               com_categorias=True, com_familias=True, com_ia=True)
+    names = {n["id"]: n["nome"] for n in nodes}
+    cats = {n["id"]: n["nome"] for n in nodes if n["tipo"] == "categoria"}
+    lig: dict[str, list] = {"ia": [], "familia": [], "categoria": [], "pacote": []}
+    for e in edges:
+        a, b = e["from"], e["to"]
+        if a != app_id and b != app_id:
+            continue
+        t = e["tipo"]
+        other = b if a == app_id else a
+        if t == "ia":
+            lig["ia"].append({"outro_id": other, "outro_nome": names.get(other, "?"),
+                              "rotulo": e["rotulo"], "detalhe": e.get("detalhe") or ""})
+        elif t == "familia":
+            lig["familia"].append({"outro_id": other, "outro_nome": names.get(other, "?"),
+                                   "publisher": e.get("detalhe") or ""})
+        elif t == "categoria":
+            hub = a if str(a).startswith("cat:") else b
+            lig["categoria"].append({"nome": cats.get(hub, "?")})
+        elif t == "pacote":
+            hub = a if str(a).startswith("pkg:") else b
+            lig["pacote"].append({"nome": names.get(hub, "?")})
+    db.close()
+    return {"app": dict(r), "ligacoes": lig}
 
 
 # ------------------------------------------------------------------ extensões

@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS apps (
     enriched INTEGER DEFAULT 0,
     first_seen TEXT,
     last_seen TEXT,
-    source TEXT
+    source TEXT,
+    install_location TEXT
 );
 CREATE TABLE IF NOT EXISTS extensions (
     id INTEGER PRIMARY KEY,
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS relations (
     app_b INTEGER NOT NULL,
     label TEXT,
     kind TEXT,                       -- 'ia' | 'categoria' | 'pacote' | 'contem'
+    detail TEXT,                     -- explicação do que os dois apps fazem juntos
     UNIQUE (app_a, app_b, kind, label)
 );
 CREATE TABLE IF NOT EXISTS suggestions (
@@ -72,6 +74,12 @@ CREATE TABLE IF NOT EXISTS suggestions (
     created TEXT
 );
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS tool_paths (
+    key TEXT NOT NULL,               -- apps.key — onde a ferramenta foi achada
+    path TEXT NOT NULL,
+    kind TEXT,                       -- pip | npm | uv | scoop | path | choco | …
+    PRIMARY KEY (key, path)
+);
 """
 
 
@@ -86,6 +94,12 @@ def connect() -> sqlite3.Connection:
 def init():
     db = connect()
     db.executescript(SCHEMA)
+    cols = {r["name"] for r in db.execute("PRAGMA table_info(relations)").fetchall()}
+    if "detail" not in cols:
+        db.execute("ALTER TABLE relations ADD COLUMN detail TEXT")
+    acols = {r["name"] for r in db.execute("PRAGMA table_info(apps)").fetchall()}
+    if "install_location" not in acols:
+        db.execute("ALTER TABLE apps ADD COLUMN install_location TEXT")
     for k, v in config.DEFAULTS.items():
         db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)", (k, v))
     db.commit()

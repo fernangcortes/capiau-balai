@@ -57,7 +57,7 @@ def _extract_json(text: str):
         return None
 
 
-def chat(db, messages, model=None, retries=2) -> dict | None:
+def chat(db, messages, model=None, retries=2, timeout=240) -> dict | None:
     key = get_key(db)
     if not key:
         return None
@@ -74,7 +74,7 @@ def chat(db, messages, model=None, retries=2) -> dict | None:
                 config.OPENROUTER_URL,
                 headers={"Authorization": f"Bearer {key}"},
                 json=payload,
-                timeout=120,
+                timeout=timeout,
             )
             if r.status_code == 200:
                 content = r.json()["choices"][0]["message"]["content"]
@@ -130,39 +130,106 @@ def enrich_apps(db, ids: list[int], progress=None) -> dict:
     return {"enriquecidos": ok}
 
 
+# Grupos de categorias com afinidade — a geração roda um lote por grupo
+# (respostas menores = sem timeout) e depois uma chamada "ponte" entre grupos.
+GRUPOS_RELACOES = [
+    ("produção audiovisual e mídia", ["Audiovisual", "Streaming", "Áudio", "Mídia", "Design", "Jogos"]),
+    ("desenvolvimento, infraestrutura e escritório", ["Desenvolvimento", "IA", "Rede/Servidor", "Escritório", "Utilitários", "Outro"]),
+]
+
+_REL_EXTRA = (
+    " Dada a lista de apps instalados (com descrição), construa o grafo de integrações REAIS. "
+    "Para cada PAR de apps com relação verdadeira — integração direta (ex.: NDI conecta OBS e "
+    "vMix), fluxo de trabalho (ex.: rclone sincroniza para Jellyfin), dependência, "
+    "compatibilidade, plugin ou complemento — devolva uma relação. "
+    "CUBRA O MÁXIMO DE APPS POSSÍVEL: todo app que se integra a outro deve aparecer em pelo "
+    "menos 1 relação. NÃO INVENTE: se não tem certeza de como os dois apps interagem, não "
+    "inclua o par. Uma única relação por par (a melhor). "
+    'Retorne {"relacoes":[{"a":id,"b":id,"rotulo":"...","juntos":"..."}]} onde "rotulo" tem '
+    '2-4 palavras PT-BR e "juntos" é UMA frase curta (máx 110 caracteres) explicando O QUE OS '
+    'DOIS PROGRAMAS FAZEM JUNTOS no fluxo de trabalho do usuário (ex.: "o rclone sincroniza a '
+    'mídia para a pasta que o Jellyfin transmite"). Seja específico e concreto.'
+)
+
+
+def _lista_rels(rows, com_desc=True):
+    return "\n".join(
+        f"id={r['id']} | {r['name']} | editor={r['publisher'] or '?'} | "
+        f"categoria={r['category'] or '?'}" + (f" | {(r['description'] or '').strip()[:110]}" if com_desc else "")
+        for r in rows
+    )
+
+
+def _salvar_relacoes(db, rels) -> int:
+    n = 0
+    for r in rels:
+        try:
+            a, b = int(r["a"]), int(r["b"])
+        except Exception:
+            continue
+        if a == b:
+            continue
+        lo, hi = min(a, b), max(a, b)
+        detail = (r.get("juntos") or "").strip()[:300]
+        db.execute("DELETE FROM relations WHERE app_a=? AND app_b=? AND kind='ia'", (lo, hi))
+        db.execute(
+            "INSERT INTO relations (app_a,app_b,label,kind,detail) VALUES (?,?,?,?,?)",
+            (lo, hi, (r.get("rotulo") or "")[:60], "ia", detail),
+        )
+        n += 1
+    db.commit()
+    return n
+
+
 def generate_relations(db, progress=None) -> dict:
     rows = [dict(r) for r in db.execute(
-        "SELECT id,name,category FROM apps WHERE hidden_auto=0 AND hidden=0 ORDER BY id LIMIT 150"
+        "SELECT id,name,publisher,category,description FROM apps "
+        "WHERE hidden_auto=0 AND hidden=0 ORDER BY id LIMIT 200"
     ).fetchall()]
     if len(rows) < 5:
         return {"relacoes": 0}
-    listing = "\n".join(f"id={r['id']} | {r['name']} | categoria={r['category'] or '?'}" for r in rows)
-    resp = chat(db, [
-        {"role": "system", "content": SYS_PERFIL + (
-            " Dada a lista de apps instalados, aponte relações REAIS entre pares: integração "
-            "(ex.: NDI conecta OBS e vMix), fluxo de trabalho (ex.: rclone sincroniza para Jellyfin), "
-            "dependência ou compatibilidade. Máximo 40 relações. Retorne "
-            '{"relacoes":[{"a":id,"b":id,"rotulo":"...","tipo":"integracao|workflow|dependencia|compatibilidade"}]}. '
-            "Use ids da lista; rotulo curto (2-4 palavras PT-BR)."
-        )},
-        {"role": "user", "content": listing},
-    ])
-    n = 0
-    if resp and isinstance(resp.get("relacoes"), list):
-        for r in resp["relacoes"]:
-            try:
-                a, b = int(r["a"]), int(r["b"])
-            except Exception:
-                continue
-            if a == b:
-                continue
-            db.execute(
-                "INSERT OR IGNORE INTO relations (app_a,app_b,label,kind) VALUES (?,?,?,?)",
-                (min(a, b), max(a, b), (r.get("rotulo") or "")[:60], "ia"),
-            )
-            n += 1
+    removed = db.execute("DELETE FROM relations WHERE kind='ia'").rowcount
     db.commit()
-    return {"relacoes": n}
+    # divide por grupos de afinidade; o que não cair em grupo vira grupo extra
+    grupos: list[list[dict]] = []
+    usados: set[int] = set()
+    for _nome, cats in GRUPOS_RELACOES:
+        g = [r for r in rows if (r["category"] or "Outro") in cats]
+        grupos.append(g)
+        usados.update(r["id"] for r in g)
+    resto = [r for r in rows if r["id"] not in usados]
+    if resto:
+        grupos.append(resto)
+    n = 0
+    # fatias pequenas: o modelo grátis trava/tima fora em respostas longas
+    FATIA = 34
+    fatias: list[list[dict]] = []
+    for g in grupos:
+        fatias.extend(g[i : i + FATIA] for i in range(0, len(g), FATIA))
+    fatias = [f for f in fatias if len(f) >= 3]
+    etapas = len(fatias) + 1
+    for fi, f in enumerate(fatias, start=1):
+        resp = chat(db, [
+            {"role": "system", "content": SYS_PERFIL + f" Até {min(50, len(f) * 2)} relações." + _REL_EXTRA},
+            {"role": "user", "content": _lista_rels(f)},
+        ], retries=1)
+        if resp and isinstance(resp.get("relacoes"), list):
+            n += _salvar_relacoes(db, resp["relacoes"])
+        if progress:
+            progress(f"lote {fi}/{etapas}", None)
+        time.sleep(1.2)
+    # ponte: integrações entre apps de grupos diferentes (ex.: rclone → Jellyfin)
+    resp = chat(db, [
+        {"role": "system", "content": SYS_PERFIL +
+         " Agora aponte APENAS integrações entre apps de DOMÍNIOS DIFERENTES (audiovisual ↔ "
+         "desenvolvimento/rede, etc.). Até 25 relações. Não repita pares já feitos." + _REL_EXTRA},
+        {"role": "user", "content": _lista_rels(rows, com_desc=False)},
+    ], retries=1)
+    if resp and isinstance(resp.get("relacoes"), list):
+        n += _salvar_relacoes(db, resp["relacoes"])
+    if progress:
+        progress(f"{etapas}/{etapas}", None)
+    return {"relacoes": n, "removidas": removed}
 
 
 def package_summary(db, pkg_id: int) -> str:
